@@ -1,1 +1,280 @@
+package main
 
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const defaultIP2LocationToken = "9cDEm63E5lk5UagDsnP9KmcU0WBlYDwU04DUblZzmwV1V6DpQJiOX4VDlSgCkYc7"
+
+type GeoSource struct {
+	ID       string
+	Source   string
+	URL      string
+	Mode     string
+	Format   string
+	Weight   float64
+	Priority int
+}
+
+func main() {
+	force := flag.Bool("force", false, "force update even if already updated today")
+	sourcesPath := flag.String("sources", "geo_sources.csv", "path to geo_sources.csv")
+	dataDir := flag.String("data", "data", "target data directory")
+	flag.Parse()
+
+	RunUpdater(*sourcesPath, *dataDir, "", *force)
+}
+
+func isSourceEnabled(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "enabled", "enable", "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func loadGeoSources(path string, ym string, token string) ([]GeoSource, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var list []GeoSource
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(strings.ToUpper(line), "ID;") {
+			continue
+		}
+		parts := strings.Split(line, ";")
+		if len(parts) < 5 {
+			continue
+		}
+
+		mode := strings.TrimSpace(parts[3])
+		if !isSourceEnabled(mode) {
+			continue
+		}
+
+		srcName := strings.ReplaceAll(strings.TrimSpace(parts[1]), "{YYYY-MM}", ym)
+		rawURL := strings.ReplaceAll(strings.TrimSpace(parts[2]), "{YYYY-MM}", ym)
+		if token != "" {
+			rawURL = strings.ReplaceAll(rawURL, "{TOKEN}", token)
+		}
+		if srcName == "" || rawURL == "" || strings.EqualFold(rawURL, "none") {
+			continue
+		}
+
+		format := strings.ToLower(strings.TrimSpace(parts[4]))
+
+		weight := 1.0
+		if len(parts) >= 6 && strings.TrimSpace(parts[5]) != "" {
+			if w, err := strconv.ParseFloat(strings.TrimSpace(parts[5]), 64); err == nil {
+				weight = w
+			}
+		}
+
+		priority := 100
+		if len(parts) >= 7 && strings.TrimSpace(parts[6]) != "" {
+			if p, err := strconv.Atoi(strings.TrimSpace(parts[6])); err == nil {
+				priority = p
+			}
+		}
+
+		list = append(list, GeoSource{
+			ID:       strings.TrimSpace(parts[0]),
+			Source:   srcName,
+			URL:      rawURL,
+			Mode:     mode,
+			Format:   format,
+			Weight:   weight,
+			Priority: priority,
+		})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Priority != list[j].Priority {
+			return list[i].Priority < list[j].Priority
+		}
+		return list[i].ID < list[j].ID
+	})
+
+	return list, nil
+}
+
+func isUpdatedToday(destPath string, today string) bool {
+	info, err := os.Stat(destPath)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return false
+	}
+	if info.ModTime().Format("2006-01-02") == today {
+		return true
+	}
+	marker, err := os.ReadFile(destPath + ".date")
+	if err == nil && strings.TrimSpace(string(marker)) == today {
+		return true
+	}
+	return false
+}
+
+func RunUpdater(sourcesPath string, dataDir string, token string, force bool) {
+	if token == "" {
+		token = defaultIP2LocationToken
+	}
+
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	ym := now.Format("2006-01")
+
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		fmt.Printf("[-] Failed to create data dir: %v\n", err)
+		return
+	}
+
+	sources, err := loadGeoSources(sourcesPath, ym, token)
+	if err != nil {
+		fmt.Printf("[-] Failed to load %s: %v\n", sourcesPath, err)
+		return
+	}
+
+	fmt.Printf("[*] Updater started (%s), active sources: %d\n", today, len(sources))
+
+	for _, src := range sources {
+		dest := filepath.Join(dataDir, src.Source)
+		if !force && isUpdatedToday(dest, today) {
+			fmt.Printf("[=] %s is already up to date for %s, skipping\n", src.Source, today)
+			continue
+		}
+
+		fmt.Printf("[*] Updating %s (priority %d)...\n", src.Source, src.Priority)
+		if err := fetchAndStore(src.URL, dest); err != nil {
+			fmt.Printf("[-] Error updating %s: %v\n", src.Source, err)
+			continue
+		}
+		_ = os.WriteFile(dest+".date", []byte(today), 0o644)
+		fmt.Printf("[+] Updated %s\n", src.Source)
+	}
+
+	fmt.Println("[+] Update cycle finished.")
+}
+
+func fetchAndStore(rawURL string, destPath string) error {
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %s", resp.Status)
+	}
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if len(bodyBytes) == 0 {
+		return fmt.Errorf("empty response body")
+	}
+	if len(bodyBytes) < 1024 && (bytes.HasPrefix(bodyBytes, []byte("<?xml")) || bytes.Contains(bodyBytes, []byte("<Error>"))) {
+		return fmt.Errorf("server returned error payload")
+	}
+
+	var dataToWrite []byte
+
+	switch {
+	case strings.HasSuffix(strings.ToLower(rawURL), ".zip") || (len(bodyBytes) >= 2 && bodyBytes[0] == 'P' && bodyBytes[1] == 'K'):
+		extracted, err := extractFromZip(bodyBytes)
+		if err != nil {
+			return err
+		}
+		dataToWrite = extracted
+
+	case strings.HasSuffix(strings.ToLower(rawURL), ".gz") || (len(bodyBytes) >= 2 && bodyBytes[0] == 0x1f && bodyBytes[1] == 0x8b):
+		gzReader, err := gzip.NewReader(bytes.NewReader(bodyBytes))
+		if err != nil {
+			return fmt.Errorf("gzip open error: %w", err)
+		}
+		defer gzReader.Close()
+
+		unzipped, err := io.ReadAll(gzReader)
+		if err != nil {
+			return fmt.Errorf("gzip read error: %w", err)
+		}
+		dataToWrite = unzipped
+
+	default:
+		dataToWrite = bodyBytes
+	}
+
+	if len(dataToWrite) == 0 {
+		return fmt.Errorf("extracted content is empty")
+	}
+
+	tmpFile := destPath + ".tmp"
+	if err := os.WriteFile(tmpFile, dataToWrite, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpFile, destPath); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
+}
+
+func extractFromZip(archive []byte) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return nil, fmt.Errorf("zip read error: %w", err)
+	}
+
+	var target *zip.File
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		upper := strings.ToUpper(f.Name)
+		if strings.HasSuffix(upper, ".MMDB") || strings.HasSuffix(upper, ".BIN") || strings.HasSuffix(upper, ".IPV6") {
+			target = f
+			break
+		}
+	}
+	if target == nil {
+		for _, f := range zr.File {
+			if !f.FileInfo().IsDir() {
+				target = f
+				break
+			}
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("no file inside zip")
+	}
+
+	rc, err := target.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+
+	return io.ReadAll(rc)
+}
