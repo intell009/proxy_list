@@ -1,15 +1,17 @@
 package main
 
 import (
-	"archive/zip"
 	"bufio"
 	"bytes"
-	"compress/gzip"
-	"flag"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -17,29 +19,96 @@ import (
 	"time"
 )
 
-const defaultIP2LocationToken = "9cDEm63E5lk5UagDsnP9KmcU0WBlYDwU04DUblZzmwV1V6DpQJiOX4VDlSgCkYc7"
-
-type GeoSource struct {
-	ID       string
-	Source   string
-	URL      string
-	Mode     string
-	Format   string
-	Weight   float64
-	Priority int
+type CleanupRule struct {
+	Rune   rune
+	Action string // remove | replace_with_space
 }
 
-func main() {
-	force := flag.Bool("force", false, "force update even if already updated today")
-	sourcesPath := flag.String("sources", "geo_sources.csv", "path to geo_sources.csv")
-	dataDir := flag.String("data", "data", "target data directory")
-	flag.Parse()
-
-	RunUpdater(*sourcesPath, *dataDir, "", *force)
+type FlagInfo struct {
+	CC       string
+	Flag     string
+	Region   string
+	Name     string
+	DirectOK bool
+	OwnerOK  bool
+	GuestOK  bool
 }
 
-func isSourceEnabled(mode string) bool {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
+type GeoIPRange struct {
+	Code   string
+	Prefix netip.Prefix
+}
+
+type MMDBReader struct {
+	data             []byte
+	nodeCount        uint32
+	recordSize       uint32
+	ipVersion        uint32
+	searchTreeSize   uint32
+	dataSectionStart uint32
+}
+
+type ParsedNode struct {
+	Scheme      string
+	Address     string // IP, CIDR or domain
+	Port        string
+	Transport   string // tcp, ws, grpc, h2, xhttp, etc.
+	SNI         string
+	Host        string
+	Obfs        string
+	IsCIDRInput bool
+	Raw         string
+	Fragment    string
+}
+
+type Engine struct {
+	cleanupRules []CleanupRule
+	flags        map[string]FlagInfo
+	geoRanges    []GeoIPRange
+	mmdbReaders  []*MMDBReader // порядок: IP2Location (main) -> DB-IP (fallback)
+}
+
+var allowedSchemes = map[string]bool{
+	"vless":       true,
+	"vmess":       true,
+	"trojan":      true,
+	"trojango":    true,
+	"ss":          true,
+	"ss2022":      true,
+	"ssr":         true,
+	"tuic":        true,
+	"hysteria":    true,
+	"hysteria2":   true,
+	"hy2":         true,
+	"juicity":     true,
+	"naive":       true,
+	"naive+https": true,
+	"naive+quic":  true,
+	"anytls":      true,
+	"shadowtls":   true,
+	"mieru":       true,
+	"snell":       true,
+	"socks":       true,
+	"socks4":      true,
+	"socks4a":     true,
+	"socks5":      true,
+	"ssh":         true,
+	"wireguard":   true,
+	"awg":         true,
+	// "http":     true,
+	// "https":    true,
+}
+
+var mmdbMetadataMarker = []byte("\xab\xcd\xefMaxMind.com")
+
+func IsAllowedScheme(scheme string) bool {
+	s := strings.ToLower(strings.TrimSpace(scheme))
+	s = strings.TrimSuffix(s, "://")
+	return allowedSchemes[s]
+}
+
+func isEnabled(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
 	case "enabled", "enable", "1", "true", "yes", "on":
 		return true
 	default:
@@ -47,234 +116,1301 @@ func isSourceEnabled(mode string) bool {
 	}
 }
 
-func loadGeoSources(path string, ym string, token string) ([]GeoSource, error) {
+func NewEngine() *Engine {
+	return &Engine{
+		flags: make(map[string]FlagInfo),
+	}
+}
+
+// --- 0. Определение путей (поддержка запуска через ярлык из CapNodes при exe в geoip) ---
+func resolveBaseDir() string {
+	if _, err := os.Stat("flags.csv"); err == nil {
+		return "."
+	}
+	if _, err := os.Stat(filepath.Join("geoip", "flags.csv")); err == nil {
+		return "geoip"
+	}
+	exePath, err := os.Executable()
+	if err == nil {
+		exeDir := filepath.Dir(exePath)
+		if _, err := os.Stat(filepath.Join(exeDir, "flags.csv")); err == nil {
+			return exeDir
+		}
+		parentDir := filepath.Dir(exeDir)
+		if _, err := os.Stat(filepath.Join(parentDir, "flags.csv")); err == nil {
+			return parentDir
+		}
+		return exeDir
+	}
+	return "."
+}
+
+func resolveProjectRoot(baseDir string) string {
+	candidates := []string{
+		".",
+		"..",
+		baseDir,
+		filepath.Dir(baseDir),
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(cand, "joint_pool")); err == nil {
+			return cand
+		}
+		if _, err := os.Stat(filepath.Join(cand, "CapNodes", "joint_pool")); err == nil {
+			return filepath.Join(cand, "CapNodes")
+		}
+	}
+	return filepath.Dir(baseDir)
+}
+
+// --- 1. Очистка строк по unicode_cleanup.csv ---
+func (e *Engine) LoadCleanup(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 
-	var list []GeoSource
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(strings.ToUpper(line), "ID;") {
+		if line == "" || strings.HasPrefix(strings.ToUpper(line), "CODE;") {
 			continue
 		}
 		parts := strings.Split(line, ";")
-		if len(parts) < 5 {
+		if len(parts) < 4 {
 			continue
 		}
+		hexCode := strings.TrimSpace(parts[0])
+		action := strings.TrimSpace(parts[3])
 
-		mode := strings.TrimSpace(parts[3])
-		if !isSourceEnabled(mode) {
+		val, err := strconv.ParseUint(hexCode, 16, 32)
+		if err != nil || val > 0x10FFFF {
 			continue
 		}
-
-		srcName := strings.ReplaceAll(strings.TrimSpace(parts[1]), "{YYYY-MM}", ym)
-		rawURL := strings.ReplaceAll(strings.TrimSpace(parts[2]), "{YYYY-MM}", ym)
-		if token != "" {
-			rawURL = strings.ReplaceAll(rawURL, "{TOKEN}", token)
-		}
-		if srcName == "" || rawURL == "" || strings.EqualFold(rawURL, "none") {
-			continue
-		}
-
-		format := strings.ToLower(strings.TrimSpace(parts[4]))
-
-		weight := 1.0
-		if len(parts) >= 6 && strings.TrimSpace(parts[5]) != "" {
-			if w, err := strconv.ParseFloat(strings.TrimSpace(parts[5]), 64); err == nil {
-				weight = w
-			}
-		}
-
-		priority := 100
-		if len(parts) >= 7 && strings.TrimSpace(parts[6]) != "" {
-			if p, err := strconv.Atoi(strings.TrimSpace(parts[6])); err == nil {
-				priority = p
-			}
-		}
-
-		list = append(list, GeoSource{
-			ID:       strings.TrimSpace(parts[0]),
-			Source:   srcName,
-			URL:      rawURL,
-			Mode:     mode,
-			Format:   format,
-			Weight:   weight,
-			Priority: priority,
+		e.cleanupRules = append(e.cleanupRules, CleanupRule{
+			Rune:   rune(val),
+			Action: action,
 		})
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].Priority != list[j].Priority {
-			return list[i].Priority < list[j].Priority
-		}
-		return list[i].ID < list[j].ID
-	})
-
-	return list, nil
+	return sc.Err()
 }
 
-func isUpdatedToday(destPath string, today string) bool {
-	info, err := os.Stat(destPath)
-	if err != nil || info.IsDir() || info.Size() == 0 {
-		return false
+func (e *Engine) CleanString(s string) string {
+	if len(e.cleanupRules) == 0 {
+		return strings.TrimSpace(s)
 	}
-	if info.ModTime().Format("2006-01-02") == today {
-		return true
-	}
-	marker, err := os.ReadFile(destPath + ".date")
-	if err == nil && strings.TrimSpace(string(marker)) == today {
-		return true
-	}
-	return false
-}
-
-func RunUpdater(sourcesPath string, dataDir string, token string, force bool) {
-	if token == "" {
-		token = defaultIP2LocationToken
-	}
-
-	now := time.Now()
-	today := now.Format("2006-01-02")
-	ym := now.Format("2006-01")
-
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		fmt.Printf("[-] Failed to create data dir: %v\n", err)
-		return
-	}
-
-	sources, err := loadGeoSources(sourcesPath, ym, token)
-	if err != nil {
-		fmt.Printf("[-] Failed to load %s: %v\n", sourcesPath, err)
-		return
-	}
-
-	fmt.Printf("[*] Updater started (%s), active sources: %d\n", today, len(sources))
-
-	for _, src := range sources {
-		dest := filepath.Join(dataDir, src.Source)
-		if !force && isUpdatedToday(dest, today) {
-			fmt.Printf("[=] %s is already up to date for %s, skipping\n", src.Source, today)
-			continue
-		}
-
-		fmt.Printf("[*] Updating %s (priority %d)...\n", src.Source, src.Priority)
-		if err := fetchAndStore(src.URL, dest); err != nil {
-			fmt.Printf("[-] Error updating %s: %v\n", src.Source, err)
-			continue
-		}
-		_ = os.WriteFile(dest+".date", []byte(today), 0o644)
-		fmt.Printf("[+] Updated %s\n", src.Source)
-	}
-
-	fmt.Println("[+] Update cycle finished.")
-}
-
-func fetchAndStore(rawURL string, destPath string) error {
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Get(rawURL)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %s", resp.Status)
-	}
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if len(bodyBytes) == 0 {
-		return fmt.Errorf("empty response body")
-	}
-	if len(bodyBytes) < 1024 && (bytes.HasPrefix(bodyBytes, []byte("<?xml")) || bytes.Contains(bodyBytes, []byte("<Error>"))) {
-		return fmt.Errorf("server returned error payload")
-	}
-
-	var dataToWrite []byte
-
-	switch {
-	case strings.HasSuffix(strings.ToLower(rawURL), ".zip") || (len(bodyBytes) >= 2 && bodyBytes[0] == 'P' && bodyBytes[1] == 'K'):
-		extracted, err := extractFromZip(bodyBytes)
-		if err != nil {
-			return err
-		}
-		dataToWrite = extracted
-
-	case strings.HasSuffix(strings.ToLower(rawURL), ".gz") || (len(bodyBytes) >= 2 && bodyBytes[0] == 0x1f && bodyBytes[1] == 0x8b):
-		gzReader, err := gzip.NewReader(bytes.NewReader(bodyBytes))
-		if err != nil {
-			return fmt.Errorf("gzip open error: %w", err)
-		}
-		defer gzReader.Close()
-
-		unzipped, err := io.ReadAll(gzReader)
-		if err != nil {
-			return fmt.Errorf("gzip read error: %w", err)
-		}
-		dataToWrite = unzipped
-
-	default:
-		dataToWrite = bodyBytes
-	}
-
-	if len(dataToWrite) == 0 {
-		return fmt.Errorf("extracted content is empty")
-	}
-
-	tmpFile := destPath + ".tmp"
-	if err := os.WriteFile(tmpFile, dataToWrite, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpFile, destPath); err != nil {
-		_ = os.Remove(tmpFile)
-		return err
-	}
-	return nil
-}
-
-func extractFromZip(archive []byte) ([]byte, error) {
-	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
-	if err != nil {
-		return nil, fmt.Errorf("zip read error: %w", err)
-	}
-
-	var target *zip.File
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		upper := strings.ToUpper(f.Name)
-		if strings.HasSuffix(upper, ".MMDB") || strings.HasSuffix(upper, ".BIN") || strings.HasSuffix(upper, ".IPV6") {
-			target = f
-			break
-		}
-	}
-	if target == nil {
-		for _, f := range zr.File {
-			if !f.FileInfo().IsDir() {
-				target = f
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		matched := false
+		for _, rule := range e.cleanupRules {
+			if r == rule.Rune {
+				matched = true
+				if rule.Action == "replace_with_space" {
+					b.WriteRune(' ')
+				}
 				break
 			}
 		}
+		if !matched {
+			b.WriteRune(r)
+		}
 	}
-	if target == nil {
-		return nil, fmt.Errorf("no file inside zip")
-	}
+	return strings.TrimSpace(b.String())
+}
 
-	rc, err := target.Open()
+// --- 2. Флаги и матрица доступов по flags.csv ---
+// Формат: CC;Flag;Region;Name_country;Status_Direct;Status_Owner;Status_Guest
+func (e *Engine) LoadFlags(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer rc.Close()
+	defer f.Close()
 
-	return io.ReadAll(rc)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(strings.ToUpper(line), "CC;") {
+			continue
+		}
+		parts := strings.Split(line, ";")
+		if len(parts) < 4 {
+			continue
+		}
+		cc := strings.ToUpper(strings.TrimSpace(parts[0]))
+		if cc == "" {
+			continue
+		}
+		flag := strings.TrimSpace(parts[1])
+		region := strings.ToUpper(strings.TrimSpace(parts[2]))
+		name := strings.TrimSpace(parts[3])
+
+		directOK := true
+		ownerOK := true
+		guestOK := true
+
+		if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" {
+			directOK = isEnabled(parts[4])
+		}
+		if len(parts) >= 6 && strings.TrimSpace(parts[5]) != "" {
+			ownerOK = isEnabled(parts[5])
+		} else {
+			ownerOK = directOK
+		}
+		if len(parts) >= 7 && strings.TrimSpace(parts[6]) != "" {
+			guestOK = isEnabled(parts[6])
+		} else {
+			guestOK = ownerOK
+		}
+
+		e.flags[cc] = FlagInfo{
+			CC:       cc,
+			Flag:     flag,
+			Region:   region,
+			Name:     name,
+			DirectOK: directOK,
+			OwnerOK:  ownerOK,
+			GuestOK:  guestOK,
+		}
+	}
+	return sc.Err()
+}
+
+func (e *Engine) IsNodeAllowed(sep string, ownerCC string, guestCC string) bool {
+	owner := strings.ToUpper(strings.TrimSpace(ownerCC))
+	if owner == "" {
+		owner = "UN"
+	}
+	guest := strings.ToUpper(strings.TrimSpace(guestCC))
+	if guest == "" {
+		guest = "UN"
+	}
+
+	ownerInfo, okOwner := e.flags[owner]
+	if !okOwner {
+		ownerInfo, okOwner = e.flags["UN"]
+	}
+	if !okOwner {
+		return true
+	}
+
+	if sep == "-" {
+		return ownerInfo.DirectOK
+	}
+
+	if sep == "=" || sep == "≡" {
+		if !ownerInfo.OwnerOK {
+			return false
+		}
+		guestInfo, okGuest := e.flags[guest]
+		if !okGuest {
+			guestInfo, okGuest = e.flags["UN"]
+		}
+		if !okGuest {
+			return true
+		}
+		return guestInfo.GuestOK
+	}
+
+	return false
+}
+
+// --- 3. Загрузка geoip.dat (Protobuf GeoIPList) ---
+func (e *Engine) LoadGeoIPDat(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	entries, err := parseGeoIPList(data)
+	if err != nil {
+		return err
+	}
+	e.geoRanges = entries
+	return nil
+}
+
+func consumeVarint(b []byte, pos int) (uint64, int, error) {
+	var x uint64
+	var s int
+	for i := 0; i < binary.MaxVarintLen64; i++ {
+		if pos+i >= len(b) {
+			return 0, pos, fmt.Errorf("unexpected EOF in varint")
+		}
+		byteVal := b[pos+i]
+		if byteVal < 0x80 {
+			if i == binary.MaxVarintLen64-1 && byteVal > 1 {
+				return 0, pos, fmt.Errorf("varint overflow")
+			}
+			return x | uint64(byteVal)<<s, pos + i + 1, nil
+		}
+		x |= uint64(byteVal&0x7f) << s
+		s += 7
+	}
+	return 0, pos, fmt.Errorf("varint too long")
+}
+
+func parseGeoIPList(data []byte) ([]GeoIPRange, error) {
+	var result []GeoIPRange
+	pos := 0
+	for pos < len(data) {
+		tag, nextPos, err := consumeVarint(data, pos)
+		if err != nil {
+			return nil, err
+		}
+		pos = nextPos
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+
+		switch wireType {
+		case 2:
+			length, nextPos, err := consumeVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos = nextPos
+			if pos+int(length) > len(data) {
+				return nil, fmt.Errorf("length out of bounds")
+			}
+			chunk := data[pos : pos+int(length)]
+			pos += int(length)
+
+			if fieldNum == 1 {
+				ranges, err := parseGeoIPEntry(chunk)
+				if err == nil {
+					result = append(result, ranges...)
+				}
+			}
+		case 0:
+			_, nextPos, err := consumeVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos = nextPos
+		case 1:
+			pos += 8
+		case 5:
+			pos += 4
+		default:
+			return nil, fmt.Errorf("unsupported wire type %d", wireType)
+		}
+	}
+	return result, nil
+}
+
+func parseGeoIPEntry(data []byte) ([]GeoIPRange, error) {
+	var code string
+	var prefixes []netip.Prefix
+	pos := 0
+
+	for pos < len(data) {
+		tag, nextPos, err := consumeVarint(data, pos)
+		if err != nil {
+			return nil, err
+		}
+		pos = nextPos
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+
+		switch wireType {
+		case 2:
+			length, nextPos, err := consumeVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos = nextPos
+			if pos+int(length) > len(data) {
+				return nil, fmt.Errorf("entry length out of bounds")
+			}
+			chunk := data[pos : pos+int(length)]
+			pos += int(length)
+
+			switch fieldNum {
+			case 1:
+				code = strings.ToUpper(string(chunk))
+			case 2:
+				if pfx, ok := parseCIDRMessage(chunk); ok {
+					prefixes = append(prefixes, pfx)
+				}
+			}
+		case 0:
+			_, nextPos, err := consumeVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos = nextPos
+		case 1:
+			pos += 8
+		case 5:
+			pos += 4
+		default:
+			return nil, fmt.Errorf("unsupported wire type %d in entry", wireType)
+		}
+	}
+
+	if code == "" || len(prefixes) == 0 {
+		return nil, nil
+	}
+
+	out := make([]GeoIPRange, 0, len(prefixes))
+	for _, p := range prefixes {
+		out = append(out, GeoIPRange{Code: code, Prefix: p})
+	}
+	return out, nil
+}
+
+func parseCIDRMessage(data []byte) (netip.Prefix, bool) {
+	var ipBytes []byte
+	var bits uint32
+	pos := 0
+
+	for pos < len(data) {
+		tag, nextPos, err := consumeVarint(data, pos)
+		if err != nil {
+			return netip.Prefix{}, false
+		}
+		pos = nextPos
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+
+		switch wireType {
+		case 2:
+			length, nextPos, err := consumeVarint(data, pos)
+			if err != nil {
+				return netip.Prefix{}, false
+			}
+			pos = nextPos
+			if pos+int(length) > len(data) {
+				return netip.Prefix{}, false
+			}
+			chunk := data[pos : pos+int(length)]
+			pos += int(length)
+			if fieldNum == 1 {
+				ipBytes = chunk
+			}
+		case 0:
+			val, nextPos, err := consumeVarint(data, pos)
+			if err != nil {
+				return netip.Prefix{}, false
+			}
+			pos = nextPos
+			if fieldNum == 2 {
+				bits = uint32(val)
+			}
+		case 1:
+			pos += 8
+		case 5:
+			pos += 4
+		default:
+			return netip.Prefix{}, false
+		}
+	}
+
+	addr, ok := netip.AddrFromSlice(ipBytes)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	addr = addr.Unmap()
+	pfx, err := addr.Prefix(int(bits))
+	if err != nil {
+		return netip.Prefix{}, false
+	}
+	return pfx, true
+}
+
+func (e *Engine) LookupCCByIP(ipStr string) string {
+	addr, err := netip.ParseAddr(strings.Trim(ipStr, "[]"))
+	if err != nil {
+		return "UN"
+	}
+	addr = addr.Unmap()
+	for _, r := range e.geoRanges {
+		if r.Prefix.Contains(addr) {
+			return r.Code
+		}
+	}
+	return "UN"
+}
+
+// --- 3.1. Загрузка и чтение MMDB (IP2Location -> DB-IP) ---
+func (e *Engine) LoadMMDB(path string) error {
+	if path == "" {
+		return os.ErrNotExist
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	reader, err := parseMMDB(raw)
+	if err != nil {
+		return err
+	}
+	e.mmdbReaders = append(e.mmdbReaders, reader)
+	return nil
+}
+
+func parseMMDB(data []byte) (*MMDBReader, error) {
+	metaIdx := bytes.LastIndex(data, mmdbMetadataMarker)
+	if metaIdx < 0 {
+		return nil, fmt.Errorf("invalid mmdb: metadata marker not found")
+	}
+
+	metaStart := metaIdx + len(mmdbMetadataMarker)
+	metaVal, _, err := decodeMMDBValue(data, metaStart, metaStart)
+	if err != nil {
+		return nil, fmt.Errorf("invalid mmdb metadata: %w", err)
+	}
+
+	metaMap, ok := metaVal.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("invalid mmdb metadata root type")
+	}
+
+	nodeCount := toUint32(metaMap["node_count"])
+	recordSize := toUint32(metaMap["record_size"])
+	ipVersion := toUint32(metaMap["ip_version"])
+	if nodeCount == 0 || (recordSize != 24 && recordSize != 28 && recordSize != 32) {
+		return nil, fmt.Errorf("unsupported mmdb tree parameters: nodes=%d rec=%d", nodeCount, recordSize)
+	}
+	if ipVersion == 0 {
+		ipVersion = 6
+	}
+
+	treeBytes := nodeCount * (recordSize * 2 / 8)
+	dataStart := uint32(metaIdx) + 16
+	if int(treeBytes) > len(data) {
+		return nil, fmt.Errorf("mmdb tree exceeds file size")
+	}
+
+	return &MMDBReader{
+		data:             data,
+		nodeCount:        nodeCount,
+		recordSize:       recordSize,
+		ipVersion:        ipVersion,
+		searchTreeSize:   treeBytes,
+		dataSectionStart: dataStart,
+	}, nil
+}
+
+func toUint32(v any) uint32 {
+	switch x := v.(type) {
+	case uint64:
+		return uint32(x)
+	case uint32:
+		return x
+	case int:
+		if x > 0 {
+			return uint32(x)
+		}
+	case int64:
+		if x > 0 {
+			return uint32(x)
+		}
+	}
+	return 0
+}
+
+func (r *MMDBReader) readNodeRecord(node uint32, index int) uint32 {
+	recordBytes := r.recordSize / 8
+	base := uint64(node) * uint64(recordBytes*2)
+	if index == 1 {
+		base += uint64(recordBytes)
+	}
+	if base+uint64(recordBytes) > uint64(r.searchTreeSize) {
+		return r.nodeCount
+	}
+
+	switch r.recordSize {
+	case 24:
+		return uint32(r.data[base])<<16 | uint32(r.data[base+1])<<8 | uint32(r.data[base+2])
+	case 28:
+		if index == 0 {
+			return uint32(r.data[base+3]>>4)<<24 | uint32(r.data[base])<<16 | uint32(r.data[base+1])<<8 | uint32(r.data[base+2])
+		}
+		return uint32(r.data[base+3]&0x0f)<<24 | uint32(r.data[base+4])<<16 | uint32(r.data[base+5])<<8 | uint32(r.data[base+6])
+	case 32:
+		return binary.BigEndian.Uint32(r.data[base : base+4])
+	default:
+		return r.nodeCount
+	}
+}
+
+func (r *MMDBReader) LookupCC(ipStr string) string {
+	if r == nil || len(r.data) == 0 {
+		return ""
+	}
+	addr, err := netip.ParseAddr(strings.Trim(ipStr, "[]"))
+	if err != nil {
+		return ""
+	}
+
+	var ipBytes []byte
+	if r.ipVersion == 4 {
+		v4 := addr.Unmap()
+		if !v4.Is4() {
+			return ""
+		}
+		a4 := v4.As4()
+		ipBytes = a4[:]
+	} else {
+		a16 := addr.As16()
+		ipBytes = a16[:]
+	}
+
+	bitCount := len(ipBytes) * 8
+	node := uint32(0)
+	startBit := 0
+	if r.ipVersion == 6 && len(ipBytes) == 16 && addr.Is4In6() {
+		for i := 0; i < 96 && node < r.nodeCount; i++ {
+			node = r.readNodeRecord(node, 0)
+		}
+		startBit = 96
+	}
+
+	for i := startBit; i < bitCount && node < r.nodeCount; i++ {
+		bit := int((ipBytes[i/8] >> uint(7-(i%8))) & 1)
+		node = r.readNodeRecord(node, bit)
+	}
+
+	if node <= r.nodeCount {
+		return ""
+	}
+
+	offset := int(r.dataSectionStart) + int(node-r.nodeCount) - 16
+	if offset < 0 || offset >= len(r.data) {
+		return ""
+	}
+
+	val, _, err := decodeMMDBValue(r.data, offset, int(r.dataSectionStart))
+	if err != nil {
+		return ""
+	}
+	return extractISOFromMMDB(val)
+}
+
+func extractISOFromMMDB(val any) string {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, key := range []string{"country", "registered_country"} {
+		if sub, ok := m[key].(map[string]any); ok {
+			if code, ok := sub["iso_code"].(string); ok {
+				code = strings.ToUpper(strings.TrimSpace(code))
+				if len(code) == 2 {
+					return code
+				}
+			}
+		}
+	}
+	if cont, ok := m["continent"].(map[string]any); ok {
+		if code, ok := cont["code"].(string); ok {
+			code = strings.ToUpper(strings.TrimSpace(code))
+			if code != "" {
+				return code
+			}
+		}
+	}
+	return ""
+}
+
+func decodeMMDBValue(data []byte, offset int, dataSectionStart int) (any, int, error) {
+	if offset < 0 || offset >= len(data) {
+		return nil, offset, fmt.Errorf("offset out of range")
+	}
+
+	ctrl := data[offset]
+	offset++
+	dataType := (ctrl >> 5) & 0x7
+
+	if dataType == 1 { // pointer
+		ptrSize := int((ctrl>>3)&0x3) + 1
+		if offset+ptrSize > len(data) {
+			return nil, offset, fmt.Errorf("pointer out of range")
+		}
+		var ptr uint32
+		switch ptrSize {
+		case 1:
+			ptr = uint32(ctrl&0x7)<<8 | uint32(data[offset])
+		case 2:
+			ptr = 2048 + (uint32(ctrl&0x7)<<16 | uint32(data[offset])<<8 | uint32(data[offset+1]))
+		case 3:
+			ptr = 133120 + (uint32(ctrl&0x7)<<24 | uint32(data[offset])<<16 | uint32(data[offset+1])<<8 | uint32(data[offset+2]))
+		case 4:
+			ptr = binary.BigEndian.Uint32(data[offset : offset+4])
+		}
+		offset += ptrSize
+		target, _, err := decodeMMDBValue(data, dataSectionStart+int(ptr), dataSectionStart)
+		return target, offset, err
+	}
+
+	if dataType == 0 { // extended type
+		if offset >= len(data) {
+			return nil, offset, fmt.Errorf("extended type EOF")
+		}
+		dataType = uint8(data[offset]) + 7
+		offset++
+	}
+
+	size := int(ctrl & 0x1f)
+	if size >= 29 {
+		bytesToRead := size - 28
+		if offset+bytesToRead > len(data) {
+			return nil, offset, fmt.Errorf("size bytes out of range")
+		}
+		var extra uint64
+		for i := 0; i < bytesToRead; i++ {
+			extra = (extra << 8) | uint64(data[offset+i])
+		}
+		offset += bytesToRead
+		switch bytesToRead {
+		case 1:
+			size = 29 + int(extra)
+		case 2:
+			size = 285 + int(extra)
+		case 3:
+			size = 65821 + int(extra)
+		}
+	}
+
+	switch dataType {
+	case 2: // utf8_string
+		if offset+size > len(data) {
+			return nil, offset, fmt.Errorf("string out of range")
+		}
+		return string(data[offset : offset+size]), offset + size, nil
+
+	case 3: // double
+		if offset+8 > len(data) {
+			return nil, offset, fmt.Errorf("double out of range")
+		}
+		return binary.BigEndian.Uint64(data[offset : offset+8]), offset + 8, nil
+
+	case 4: // bytes
+		if offset+size > len(data) {
+			return nil, offset, fmt.Errorf("bytes out of range")
+		}
+		b := make([]byte, size)
+		copy(b, data[offset:offset+size])
+		return b, offset + size, nil
+
+	case 5, 6, 9, 10: // uint16, uint32, uint64, uint128
+		if offset+size > len(data) {
+			return nil, offset, fmt.Errorf("uint out of range")
+		}
+		var v uint64
+		for i := 0; i < size && i < 8; i++ {
+			v = (v << 8) | uint64(data[offset+i])
+		}
+		return v, offset + size, nil
+
+	case 7: // map
+		m := make(map[string]any, size)
+		for i := 0; i < size; i++ {
+			kVal, nextOff, err := decodeMMDBValue(data, offset, dataSectionStart)
+			if err != nil {
+				return nil, nextOff, err
+			}
+			keyStr, _ := kVal.(string)
+			vVal, nextOff2, err := decodeMMDBValue(data, nextOff, dataSectionStart)
+			if err != nil {
+				return nil, nextOff2, err
+			}
+			m[keyStr] = vVal
+			offset = nextOff2
+		}
+		return m, offset, nil
+
+	case 8: // int32
+		if offset+size > len(data) {
+			return nil, offset, fmt.Errorf("int32 out of range")
+		}
+		var v int32
+		for i := 0; i < size; i++ {
+			v = (v << 8) | int32(data[offset+i])
+		}
+		return v, offset + size, nil
+
+	case 11: // array
+		arr := make([]any, size)
+		for i := 0; i < size; i++ {
+			elem, nextOff, err := decodeMMDBValue(data, offset, dataSectionStart)
+			if err != nil {
+				return nil, nextOff, err
+			}
+			arr[i] = elem
+			offset = nextOff
+		}
+		return arr, offset, nil
+
+	case 14: // boolean
+		return size != 0, offset, nil
+
+	default:
+		if offset+size > len(data) {
+			return nil, offset, fmt.Errorf("unknown type out of range")
+		}
+		return nil, offset + size, nil
+	}
+}
+
+func (e *Engine) LookupOwnerCCByIP(ipStr string) string {
+	cleanIP := strings.Trim(strings.TrimSpace(ipStr), "[]")
+	if cleanIP == "" {
+		return "UN"
+	}
+
+	// 1. Loyalsoldier geoip.dat
+	if cc := e.LookupCCByIP(cleanIP); cc != "" && cc != "UN" {
+		return cc
+	}
+
+	// 2. Каскад MMDB: IP2Location -> DB-IP
+	for _, r := range e.mmdbReaders {
+		if cc := r.LookupCC(cleanIP); cc != "" && cc != "UN" {
+			return cc
+		}
+	}
+
+	return "UN"
+}
+
+func findLatestDBIPMMDB(dataDir string) string {
+	matches, err := filepath.Glob(filepath.Join(dataDir, "dbip-country-lite-*.mmdb"))
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	sort.Strings(matches)
+	return matches[len(matches)-1]
+}
+
+// --- 4. Парсер нод ---
+func decodeBase64Flexible(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "-", "+")
+	s = strings.ReplaceAll(s, "_", "/")
+	if m := len(s) % 4; m != 0 {
+		s += strings.Repeat("=", 4-m)
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func encodeBase64URLSafe(s string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(s))
+}
+
+func ParseNode(line string) (ParsedNode, error) {
+	node := ParsedNode{Raw: line}
+	idx := strings.Index(line, "://")
+	if idx <= 0 {
+		return node, fmt.Errorf("missing scheme")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(line[:idx]))
+	node.Scheme = scheme
+
+	if !IsAllowedScheme(scheme) {
+		return node, fmt.Errorf("disallowed scheme: %s", scheme)
+	}
+
+	body := line
+	if hashIdx := strings.Index(body, "#"); hashIdx >= 0 {
+		node.Fragment, _ = url.QueryUnescape(body[hashIdx+1:])
+		body = body[:hashIdx]
+	}
+
+	switch scheme {
+	case "vmess":
+		b64Part := strings.TrimPrefix(body, "vmess://")
+		decoded := decodeBase64Flexible(b64Part)
+		var payload map[string]any
+		if decoded != "" && json.Unmarshal([]byte(decoded), &payload) == nil {
+			if add, ok := payload["add"].(string); ok {
+				node.Address = strings.Trim(strings.TrimSpace(add), "[]")
+			}
+			if portVal, ok := payload["port"]; ok {
+				node.Port = fmt.Sprint(portVal)
+			}
+			if netType, ok := payload["net"].(string); ok {
+				node.Transport = strings.ToLower(strings.TrimSpace(netType))
+			}
+			if host, ok := payload["host"].(string); ok {
+				node.Host = strings.TrimSpace(host)
+			}
+			if sni, ok := payload["sni"].(string); ok {
+				node.SNI = strings.TrimSpace(sni)
+			}
+			if _, err := netip.ParsePrefix(node.Address); err == nil {
+				node.IsCIDRInput = true
+			}
+			return node, nil
+		}
+		u, err := url.Parse(body)
+		if err != nil {
+			return node, err
+		}
+		node.Address = u.Hostname()
+		node.Port = u.Port()
+		if _, err := netip.ParsePrefix(node.Address); err == nil {
+			node.IsCIDRInput = true
+		}
+		return node, nil
+
+	case "ssr":
+		b64Part := strings.TrimPrefix(body, "ssr://")
+		decoded := decodeBase64Flexible(b64Part)
+		mainPart := decoded
+		if qIdx := strings.Index(decoded, "/?"); qIdx >= 0 {
+			mainPart = decoded[:qIdx]
+		}
+		segs := strings.Split(mainPart, ":")
+		if len(segs) >= 2 {
+			node.Address = strings.Trim(strings.TrimSpace(segs[0]), "[]")
+			node.Port = strings.TrimSpace(segs[1])
+		}
+		if _, err := netip.ParsePrefix(node.Address); err == nil {
+			node.IsCIDRInput = true
+		}
+		return node, nil
+
+	case "ss":
+		rest := strings.TrimPrefix(body, "ss://")
+		var queryPart string
+		if qIdx := strings.Index(rest, "?"); qIdx >= 0 {
+			queryPart = rest[qIdx+1:]
+			rest = rest[:qIdx]
+		}
+		if queryPart != "" {
+			if vals, err := url.ParseQuery(queryPart); err == nil {
+				node.Host = firstNonEmpty(vals.Get("host"), vals.Get("obfs-host"))
+				node.SNI = vals.Get("sni")
+				pluginRaw := vals.Get("plugin")
+				if pluginRaw != "" {
+					for _, seg := range strings.Split(pluginRaw, ";") {
+						kv := strings.SplitN(seg, "=", 2)
+						if len(kv) == 2 {
+							k := strings.ToLower(strings.TrimSpace(kv[0]))
+							v := strings.TrimSpace(kv[1])
+							if k == "mode" && node.Transport == "" {
+								node.Transport = strings.ToLower(v)
+							} else if k == "host" && node.Host == "" {
+								node.Host = v
+							}
+						} else if seg != "" && node.Transport == "" {
+							node.Transport = strings.ToLower(seg)
+						}
+					}
+				}
+			}
+		}
+
+		if atIdx := strings.LastIndex(rest, "@"); atIdx >= 0 {
+			hostPort := rest[atIdx+1:]
+			host, port, err := net.SplitHostPort(hostPort)
+			if err != nil {
+				node.Address = strings.Trim(hostPort, "[]")
+			} else {
+				node.Address = strings.Trim(host, "[]")
+				node.Port = port
+			}
+			if _, err := netip.ParsePrefix(node.Address); err == nil {
+				node.IsCIDRInput = true
+			}
+			return node, nil
+		}
+
+		decoded := decodeBase64Flexible(rest)
+		if atIdx := strings.LastIndex(decoded, "@"); atIdx >= 0 {
+			hostPort := decoded[atIdx+1:]
+			host, port, err := net.SplitHostPort(hostPort)
+			if err == nil {
+				node.Address = strings.Trim(host, "[]")
+				node.Port = port
+			} else {
+				node.Address = strings.Trim(hostPort, "[]")
+			}
+			if _, err := netip.ParsePrefix(node.Address); err == nil {
+				node.IsCIDRInput = true
+			}
+		}
+		return node, nil
+
+	default:
+		u, err := url.Parse(body)
+		if err != nil {
+			return node, err
+		}
+		node.Address = u.Hostname()
+		node.Port = u.Port()
+		q := u.Query()
+		node.Transport = strings.ToLower(firstNonEmpty(q.Get("type"), q.Get("transport"), q.Get("network")))
+		node.SNI = firstNonEmpty(q.Get("sni"), q.Get("peer"), q.Get("serverName"))
+		node.Host = firstNonEmpty(q.Get("host"), q.Get("obfs-host"), q.Get("authority"))
+		node.Obfs = firstNonEmpty(q.Get("obfs"), q.Get("obfs-param"))
+		if _, err := netip.ParsePrefix(node.Address); err == nil {
+			node.IsCIDRInput = true
+		}
+		return node, nil
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// --- 5. Знаковая логика (-, =, ≡) и сборка тега ---
+func (e *Engine) ResolveOwnerCC(addr string) string {
+	if addr == "" {
+		return "UN"
+	}
+	cleanAddr := strings.Trim(addr, "[]")
+	if pfx, err := netip.ParsePrefix(cleanAddr); err == nil {
+		return e.LookupOwnerCCByIP(pfx.Addr().String())
+	}
+	if _, err := netip.ParseAddr(cleanAddr); err == nil {
+		return e.LookupOwnerCCByIP(cleanAddr)
+	}
+	ips, err := net.LookupIP(cleanAddr)
+	if err != nil || len(ips) == 0 {
+		return "UN"
+	}
+	for _, ip := range ips {
+		if cc := e.LookupOwnerCCByIP(ip.String()); cc != "UN" {
+			return cc
+		}
+	}
+	return "UN"
+}
+
+func isCDNLike(node ParsedNode) bool {
+	targets := []string{
+		strings.ToLower(strings.TrimSpace(node.Address)),
+		strings.ToLower(strings.TrimSpace(node.Host)),
+		strings.ToLower(strings.TrimSpace(node.SNI)),
+	}
+	cdnMarkers := []string{
+		"workers.dev",
+		"pages.dev",
+		"cloudflare",
+		"fastly.net",
+		"akamai",
+		"cloudfront.net",
+	}
+	for _, t := range targets {
+		if t == "" {
+			continue
+		}
+		for _, m := range cdnMarkers {
+			if strings.Contains(t, m) {
+				return true
+			}
+		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(node.Transport)) {
+	case "ws", "websocket", "xhttp", "httpupgrade", "grpc":
+		if strings.TrimSpace(node.Host) != "" || strings.TrimSpace(node.SNI) != "" {
+			return true
+		}
+	}
+
+	if strings.TrimSpace(node.Obfs) != "" && strings.TrimSpace(node.Host) != "" {
+		return true
+	}
+
+	return false
+}
+
+func (e *Engine) ChooseConnector(node ParsedNode) string {
+	if node.IsCIDRInput {
+		return "≡"
+	}
+	if isCDNLike(node) {
+		return "="
+	}
+	return "-"
+}
+
+func (e *Engine) ResolveGuestCC(node ParsedNode, ownerCC string, sep string) string {
+	if sep == "-" {
+		if strings.TrimSpace(ownerCC) == "" {
+			return "UN"
+		}
+		return strings.ToUpper(strings.TrimSpace(ownerCC))
+	}
+	return "UN"
+}
+
+func (e *Engine) GetFlag(cc string) string {
+	code := strings.ToUpper(strings.TrimSpace(cc))
+	if code == "EU" {
+		if info, ok := e.flags["EU"]; ok && info.Flag != "" {
+			return info.Flag
+		}
+		return "🇪🇺"
+	}
+	if info, ok := e.flags[code]; ok && info.Flag != "" {
+		return info.Flag
+	}
+	if info, ok := e.flags["UN"]; ok && info.Flag != "" {
+		return info.Flag
+	}
+	return "🇺🇳"
+}
+
+func (e *Engine) BuildTag(node ParsedNode) (tag string, sep string, ownerCC string, guestCC string) {
+	ownerCC = strings.ToUpper(strings.TrimSpace(e.ResolveOwnerCC(node.Address)))
+	if ownerCC == "" {
+		ownerCC = "UN"
+	}
+
+	sep = e.ChooseConnector(node)
+	guestCC = e.ResolveGuestCC(node, ownerCC, sep)
+
+	ownerFlag := e.GetFlag(ownerCC)
+	guestFlag := e.GetFlag(guestCC)
+
+	return fmt.Sprintf("#%s%s%s", ownerFlag, sep, guestFlag), sep, ownerCC, guestCC
+}
+
+func formatNodeWithTag(cleaned string, node ParsedNode, tag string) string {
+	cleanTag := strings.TrimPrefix(tag, "#")
+
+	if node.Scheme == "vmess" {
+		b64Part := strings.TrimPrefix(cleaned, "vmess://")
+		if hashIdx := strings.Index(b64Part, "#"); hashIdx >= 0 {
+			b64Part = b64Part[:hashIdx]
+		}
+		decoded := decodeBase64Flexible(b64Part)
+		var payload map[string]any
+		if decoded != "" && json.Unmarshal([]byte(decoded), &payload) == nil {
+			payload["ps"] = cleanTag
+			if rawJSON, err := json.Marshal(payload); err == nil {
+				return "vmess://" + encodeBase64URLSafe(string(rawJSON))
+			}
+		}
+	}
+
+	if node.Scheme == "ssr" {
+		body := cleaned
+		if hashIdx := strings.Index(body, "#"); hashIdx >= 0 {
+			body = body[:hashIdx]
+		}
+		b64Part := strings.TrimPrefix(body, "ssr://")
+		decoded := decodeBase64Flexible(b64Part)
+		if decoded != "" {
+			b64Remarks := encodeBase64URLSafe(cleanTag)
+			if qIdx := strings.Index(decoded, "/?"); qIdx >= 0 {
+				prefix := decoded[:qIdx+2]
+				queryStr := decoded[qIdx+2:]
+				var newParams []string
+				hasRemarks := false
+				for _, kv := range strings.Split(queryStr, "&") {
+					if strings.HasPrefix(kv, "remarks=") {
+						newParams = append(newParams, "remarks="+b64Remarks)
+						hasRemarks = true
+					} else if kv != "" {
+						newParams = append(newParams, kv)
+					}
+				}
+				if !hasRemarks {
+					newParams = append(newParams, "remarks="+b64Remarks)
+				}
+				return "ssr://" + encodeBase64URLSafe(prefix+strings.Join(newParams, "&"))
+			}
+			return "ssr://" + encodeBase64URLSafe(decoded+"/?remarks="+b64Remarks)
+		}
+	}
+
+	baseURI := cleaned
+	if idx := strings.Index(baseURI, "#"); idx >= 0 {
+		baseURI = baseURI[:idx]
+	}
+	return baseURI + tag
+}
+
+// --- 6. Ежедневная проверка баз в /data (сравнение только по календарной дате YYYY-MM-DD) ---
+func needsDailyUpdate(dataDir string) bool {
+	today := time.Now().Format("2006-01-02")
+	markerPath := filepath.Join(dataDir, ".last_update_date")
+	if b, err := os.ReadFile(markerPath); err == nil {
+		if strings.TrimSpace(string(b)) == today {
+			return false
+		}
+	}
+
+	entries, err := os.ReadDir(dataDir)
+	if err != nil || len(entries) == 0 {
+		return true
+	}
+
+	hasRelevantFile := false
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		hasRelevantFile = true
+		if info.ModTime().Format("2006-01-02") != today {
+			return true
+		}
+	}
+
+	if hasRelevantFile {
+		_ = os.WriteFile(markerPath, []byte(today), 0o644)
+		return false
+	}
+	return true
+}
+
+func runDailyUpdaterIfNeeded(baseDir string, dataDir string) {
+	if !needsDailyUpdate(dataDir) {
+		return
+	}
+
+	exePath, _ := os.Executable()
+	candidates := []string{
+		filepath.Join(baseDir, "updater.exe"),
+		filepath.Join(filepath.Dir(exePath), "updater.exe"),
+		"updater.exe",
+	}
+
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if _, err := os.Stat(cand); err == nil {
+			fmt.Printf("[*] Running daily updater: %s\n", cand)
+			cmd := exec.Command(cand, "-data", dataDir)
+			cmd.Dir = baseDir
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if err := cmd.Run(); err != nil {
+				fmt.Printf("[!] updater.exe exited with error: %v\n", err)
+			} else {
+				_ = os.WriteFile(filepath.Join(dataDir, ".last_update_date"), []byte(time.Now().Format("2006-01-02")), 0o644)
+			}
+			return
+		}
+	}
+}
+
+func main() {
+	baseDir := resolveBaseDir()
+	projectRoot := resolveProjectRoot(baseDir)
+	dataDir := filepath.Join(baseDir, "data")
+
+	runDailyUpdaterIfNeeded(baseDir, dataDir)
+
+	eng := NewEngine()
+
+	cleanupPath := filepath.Join(baseDir, "unicode_cleanup.csv")
+	if err := eng.LoadCleanup(cleanupPath); err != nil {
+		fmt.Printf("[!] %s not loaded: %v\n", cleanupPath, err)
+	}
+
+	flagsPath := filepath.Join(baseDir, "flags.csv")
+	if err := eng.LoadFlags(flagsPath); err != nil {
+		fmt.Printf("[!] %s not loaded: %v\n", flagsPath, err)
+	}
+
+	geoipPath := filepath.Join(dataDir, "geoip.dat")
+	if err := eng.LoadGeoIPDat(geoipPath); err != nil {
+		fmt.Printf("[!] %s not loaded: %v\n", geoipPath, err)
+	} else {
+		fmt.Printf("[*] Loaded %d CIDR prefixes from %s\n", len(eng.geoRanges), geoipPath)
+	}
+
+	// Main MMDB: IP2LOCATION-LITE-DB1.mmdb
+	ip2lPath := filepath.Join(dataDir, "IP2LOCATION-LITE-DB1.mmdb")
+	if err := eng.LoadMMDB(ip2lPath); err != nil {
+		fmt.Printf("[!] %s not loaded: %v\n", ip2lPath, err)
+	} else {
+		fmt.Printf("[*] Loaded main MMDB: %s\n", ip2lPath)
+	}
+
+	// Fallback MMDB: latest dbip-country-lite-*.mmdb
+	dbipPath := findLatestDBIPMMDB(dataDir)
+	if dbipPath != "" {
+		if err := eng.LoadMMDB(dbipPath); err != nil {
+			fmt.Printf("[!] %s not loaded: %v\n", dbipPath, err)
+		} else {
+			fmt.Printf("[*] Loaded fallback MMDB: %s\n", dbipPath)
+		}
+	}
+
+	inPath := filepath.Join(projectRoot, "joint_pool", "grabber_all.txt")
+	outPath := filepath.Join(projectRoot, "joint_pool", "geoip_all.txt")
+
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		fmt.Printf("[!] Failed to create output dir: %v\n", err)
+		return
+	}
+
+	inFile, err := os.Open(inPath)
+	if err != nil {
+		fmt.Printf("[!] Failed to open %s: %v\n", inPath, err)
+		return
+	}
+	defer inFile.Close()
+
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		fmt.Printf("[!] Failed to create %s: %v\n", outPath, err)
+		return
+	}
+	defer outFile.Close()
+
+	writer := bufio.NewWriter(outFile)
+	scanner := bufio.NewScanner(inFile)
+	seen := make(map[string]struct{})
+
+	written := 0
+	filtered := 0
+
+	for scanner.Scan() {
+		cleaned := eng.CleanString(scanner.Text())
+		if cleaned == "" || strings.HasPrefix(cleaned, "#") {
+			continue
+		}
+
+		node, err := ParseNode(cleaned)
+		if err != nil {
+			filtered++
+			continue
+		}
+
+		tag, sep, ownerCC, guestCC := eng.BuildTag(node)
+		if !eng.IsNodeAllowed(sep, ownerCC, guestCC) {
+			filtered++
+			continue
+		}
+
+		finalLine := formatNodeWithTag(cleaned, node, tag)
+		if _, exists := seen[finalLine]; exists {
+			continue
+		}
+		seen[finalLine] = struct{}{}
+
+		_, _ = writer.WriteString(finalLine + "\n")
+		written++
+	}
+
+	_ = writer.Flush()
+	fmt.Printf("[*] Done. Written: %d, Filtered/Invalid: %d -> %s\n", written, filtered, outPath)
 }
